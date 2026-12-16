@@ -92,7 +92,12 @@ uintptr_t find_fps_var_address(pid_t pid) {
     uint8_t *setter_call = NULL;
     uintptr_t fps_var_addr = 0; // Default return value is 0 (failure)
 
-    int16_t pattern[] = { 0xB9, 0x3C, 0x00, 0x00, 0x00, 0xE8, ANY_, ANY_, ANY_, ANY_, 0x80 };
+    // CN 7.3: the call is followed by two RIP-relative loads and add ecx,-2.
+    const int16_t pattern[] = {
+        0xB9, 0x3C, 0, 0, 0, 0xE8, ANY_, ANY_, ANY_, ANY_,
+        0x8B, 0x0D, ANY_, ANY_, ANY_, ANY_,
+        0x48, 0x8B, 0x15, ANY_, ANY_, ANY_, ANY_, 0x83, 0xC1, 0xFE
+    };
     size_t pattern_len = sizeof(pattern)/sizeof(pattern[0]);
 
     snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
@@ -162,6 +167,20 @@ uintptr_t find_fps_var_address(pid_t pid) {
     int32_t rip_offset;
     memcpy(&rip_offset, &instr_bytes[2], 4);
     
+    // Require the adjacent getter to reference the very same variable.
+    uint8_t getter[7];
+    int32_t getter_offset;
+    if (instr_bytes[6] != 0xC3 ||
+        !read_process_memory(pid, (uintptr_t)current_addr - 16, getter, sizeof(getter)) ||
+        getter[0] != 0x8B || getter[1] != 0x05 || getter[6] != 0xC3) {
+        fprintf(stderr, "Error: FPS getter/setter pair not found.\n");
+        goto out_cleanup;
+    }
+    memcpy(&getter_offset, getter + 2, sizeof(getter_offset));
+    if ((int64_t)getter_offset != (int64_t)rip_offset + 16) {
+        fprintf(stderr, "Error: FPS getter and setter disagree.\n");
+        goto out_cleanup;
+    }
     fps_var_addr = (uintptr_t)(current_addr + 6 + rip_offset);
 
 out_cleanup:
@@ -204,6 +223,11 @@ int main(int argc, char **argv) {
 
     if (is_dry_run) {
         int32_t current_fps;
+        if (interval <= 0) {
+            if (!read_process_memory(pid, fps_addr, &current_fps, sizeof(current_fps))) return 1;
+            printf("Current FPS limit: %d\n", current_fps);
+            return 0;
+        }
         if (interval > 0) {
             while (read_process_memory(pid, fps_addr, &current_fps, sizeof(current_fps))) {
                 printf("\rCurrent FPS limit: %-5d", current_fps);
